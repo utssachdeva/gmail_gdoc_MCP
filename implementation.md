@@ -38,7 +38,9 @@ Create the package layout from architecture §6:
 mcp-productivity-server/
 ├── pyproject.toml
 ├── .env.example
-├── Dockerfile
+├── vercel.json
+├── api/
+│   └── index.py
 ├── README.md
 ├── src/mcp_productivity/
 │   ├── __main__.py
@@ -169,15 +171,15 @@ Upstream retries: max 3 attempts, exponential backoff (0.5s / 1s / 2s), honour `
 
 ---
 
-### M4 — Remote (Streamable HTTP)
+### M4 — Remote (Streamable HTTP on Vercel)
 
 | Task | Notes |
 |------|-------|
-| HTTP transport | Single `/mcp` endpoint via SDK |
+| HTTP transport | Single `/mcp` endpoint via SDK in stateless mode (`stateless_http=True`, `json_response=True`) |
 | Auth | `Authorization: Bearer MCP_API_KEY`; constant-time compare; fatal if key missing at startup |
 | Health | `GET /health` → `{ "status": "ok" }` (no secrets) |
 | CORS | Only if `CORS_ORIGINS` set |
-| Docker | Non-root, port 8080, env-based config |
+| Vercel ASGI | Export `create_http_app()` from `server.py`, expose `app` in `api/index.py`, rewrite `/health` and `/mcp` in `vercel.json`, bootstrap `/tmp/token.json` from `TOKEN_BLOB_B64` on cold start |
 
 **Exit criteria**
 
@@ -206,7 +208,7 @@ Upstream retries: max 3 attempts, exponential backoff (0.5s / 1s / 2s), honour `
 | Module | Must implement | Must not |
 |--------|----------------|----------|
 | `cli.py` | transport selection, `auth` | Google API calls |
-| `server.py` | FastMCP registration, wire deps | business rules inline |
+| `server.py` | FastMCP registration, `create_http_app()` ASGI factory, wire deps | business rules inline |
 | `models/*` | Pydantic v2, JSON Schema for MCP | call Google |
 | `tools/*` | validate → policy → dry_run/provider → audit | raw HTTP |
 | `providers/gmail.py` | MIME send + retries | recipient policy |
@@ -291,6 +293,7 @@ Handle each case explicitly in code and cover with a unit test unless marked “
 | T7 | Audit disk full / unwritable | Tool still returns success/error; stderr warning |
 | T8 | `/health` without API key | `200` ok; no token material |
 | T9 | Client reconnects stdio | New process; rate limiter resets (documented) |
+| T10 | Vercel cold start / read-only bundle | Decode `TOKEN_BLOB_B64` → `/tmp/token.json`; stateless HTTP avoids session loss; rate limiter is per warm instance |
 
 ### 6.4 Security / abuse
 
@@ -424,7 +427,7 @@ Assign pass/fail per category; **all categories must Pass**.
 | 3 | `send_email` + mime + policy hooks | Mocked tests green; 1 live send |
 | 4 | `append_to_google_doc` + docs_id | Mocked tests; 1 live append; non-destroy check |
 | 5 | Errors, dry_run, rate limit, audit, sanitize | Edge-case suite ≥90% mapped |
-| 6 | M4 HTTP + Docker + bearer | Custom agent remote call |
+| 6 | M4 HTTP + Vercel ASGI + bearer | Custom agent remote call |
 | 7 | M5 README, client smoke, eval metrics | `eval-report` targets met |
 
 ---

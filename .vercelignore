@@ -1,0 +1,17 @@
+.env
+.env.local
+credentials.json
+Credentials.json
+client_secret*.json
+token.json
+token.enc
+*.pem
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+tests/

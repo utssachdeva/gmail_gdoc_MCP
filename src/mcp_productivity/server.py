@@ -13,8 +13,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcp_productivity.config import Settings, get_settings
+from mcp_productivity.token_store import bootstrap_token_file
 from mcp_productivity.tools.append_doc import run_append_to_google_doc
 from mcp_productivity.tools.send_email import run_send_email
 
@@ -130,6 +132,58 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+class StatelessMCPApp:
+    """Builds a fresh stateless Streamable HTTP app per request.
+
+    Serverless runtimes may skip ASGI lifespan events and freeze the event loop
+    between invocations, so the SDK session manager (whose ``run()`` is
+    single-use) is started and stopped inside each request. Rate limits and
+    credentials live at module level and are shared per warm instance.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+
+        mcp_app = create_server(self._settings).streamable_http_app(
+            streamable_http_path="/mcp",
+            stateless_http=True,
+            json_response=True,
+            host=self._settings.host,
+        )
+        async with mcp_app.router.lifespan_context(mcp_app):
+            await mcp_app(scope, receive, send)
+
+
+def create_http_app(settings: Settings | None = None) -> ASGIApp:
+    cfg = settings or get_settings()
+    if not cfg.mcp_api_key:
+        raise RuntimeError(
+            "MCP_API_KEY is required for HTTP mode. Refusing to start an open proxy."
+        )
+    bootstrap_token_file(cfg)
+
+    app: ASGIApp = BearerAuthMiddleware(StatelessMCPApp(cfg), api_key=cfg.mcp_api_key)
+    origins = cfg.cors_origin_list()
+    if origins:
+        app = CORSMiddleware(
+            app,
+            allow_origins=origins,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+    return app
+
+
 def run_stdio(settings: Settings | None = None) -> None:
     cfg = settings or get_settings()
     server = create_server(cfg)
@@ -143,17 +197,5 @@ def run_http(settings: Settings | None = None) -> None:
             "MCP_API_KEY is required for HTTP mode. Refusing to start an open proxy."
         )
 
-    server = create_server(cfg)
-    app = server.streamable_http_app(streamable_http_path="/mcp")
-    app.add_middleware(BearerAuthMiddleware, api_key=cfg.mcp_api_key)
-
-    origins = cfg.cors_origin_list()
-    if origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
-
+    app = create_http_app(cfg)
     uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower())

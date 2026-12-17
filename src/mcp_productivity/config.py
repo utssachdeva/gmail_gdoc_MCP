@@ -26,6 +26,9 @@ class Settings(BaseSettings):
 
     google_token_path: str | None = None
     token_encryption_key: str | None = None
+    # Base64 of the encrypted token file; written to GOOGLE_TOKEN_PATH on cold start
+    token_blob_b64: str | None = None
+    force_token_bootstrap: bool = False
     # From address when Gmail getProfile is unavailable under gmail.send alone
     sender_email: str | None = None
 

@@ -92,18 +92,20 @@ Client config:
 - Health: `GET /health` (no API key)  
 - Missing/wrong bearer → **401**
 
-### Docker
+### Vercel
 
-```bash
-docker build -t mcp-productivity .
-docker run --rm -p 8080:8080 ^
-  -e MCP_API_KEY=change-me ^
-  -e GOOGLE_CLIENT_ID=... ^
-  -e GOOGLE_CLIENT_SECRET=... ^
-  -e GOOGLE_TOKEN_PATH=/data/token.enc ^
-  -e TOKEN_ENCRYPTION_KEY=... ^
-  -v %USERPROFILE%\.mcp-productivity:/data ^
-  mcp-productivity
+The repo deploys as a Python Serverless Function: `api/index.py` exposes the ASGI app, and `vercel.json` rewrites `/mcp` and `/health` to it. HTTP runs in stateless Streamable HTTP mode.
+
+Set these env vars in Vercel (see [deploymentplan.md](./deploymentplan.md)):
+
+```env
+MCP_API_KEY=change-me
+GOOGLE_CLIENT_ID=...
+GOOGLE_CLIENT_SECRET=...
+GOOGLE_TOKEN_PATH=/tmp/token.json
+TOKEN_ENCRYPTION_KEY=...
+TOKEN_BLOB_B64=...   # base64 of the encrypted token.json from `mcp-productivity auth`
+SENDER_EMAIL=you@gmail.com
 ```
 
 ## Tools

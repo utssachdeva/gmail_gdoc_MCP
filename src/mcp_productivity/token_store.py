@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +20,44 @@ logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "mcp-productivity"
 KEYRING_USER = "default"
+
+
+def bootstrap_token_file(settings: Settings | None = None) -> Path | None:
+    """Write the encrypted token from TOKEN_BLOB_B64 to GOOGLE_TOKEN_PATH.
+
+    Serverless bundles are read-only, so when no path is configured the token
+    goes to the system temp dir (``/tmp`` on Vercel). The blob stays encrypted.
+    """
+    cfg = settings or get_settings()
+    if not cfg.token_blob_b64:
+        return None
+    if not cfg.google_token_path:
+        cfg.google_token_path = str(Path(tempfile.gettempdir()) / "token.json")
+    path = Path(cfg.google_token_path).expanduser()
+    if path.exists() and not cfg.force_token_bootstrap:
+        return path
+    try:
+        data = base64.b64decode(cfg.token_blob_b64.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        logger.warning(
+            "token_bootstrap_invalid_b64",
+            extra={"event": "token_bootstrap_invalid_b64", "message": str(exc)},
+        )
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except OSError as exc:
+        logger.warning(
+            "token_bootstrap_failed",
+            extra={"event": "token_bootstrap_failed", "message": str(exc)},
+        )
+        return None
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return path
 
 
 class TokenStore:

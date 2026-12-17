@@ -1,8 +1,8 @@
-# Deployment Plan: Railway (HTTP MCP Server)
+# Deployment Plan: Vercel (HTTP MCP Server)
 
 **Target:** Streamable HTTP mode of the Universal Productivity MCP Server  
-**Why Railway:** Long-running container, Dockerfile-native, HTTPS URL, env/secrets — fits [architecture.md](./architecture.md) §12 better than serverless (Vercel).  
-**Out of scope:** stdio local clients, multi-replica rate sharing, MCP OAuth 2.1 (v1.1).
+**Why Vercel:** Zero-ops HTTPS deployment from GitHub, native Python ASGI support, built-in env/secrets management, and free Hobby tier without always-on container limits.  
+**Out of scope:** stdio local clients, cross-instance shared rate limiting (v1.1 Redis/KV), MCP OAuth 2.1 (v1.1).
 
 ---
 
@@ -10,61 +10,78 @@
 
 | # | Outcome |
 |---|--------|
-| D1 | Public `https://<service>.up.railway.app/mcp` (or custom domain) serving Streamable HTTP |
+| D1 | Public `https://<project>.vercel.app/mcp` (or custom domain) serving stateless Streamable HTTP |
 | D2 | `GET /health` returns `{ "status": "ok" }` without auth |
 | D3 | All other routes require `Authorization: Bearer <MCP_API_KEY>` |
 | D4 | Google send + Docs append work with the same encrypted refresh token used locally |
-| D5 | Secrets never committed; single replica (v1 rate limits are in-process) |
+| D5 | Secrets never committed; token bootstrapped in `/tmp` from `TOKEN_BLOB_B64` on cold start |
 
 ---
 
-## 2. Architecture on Railway
+## 2. Architecture on Vercel
 
 ```
 MCP client (Cursor / Claude / custom agent)
         │  HTTPS + Bearer MCP_API_KEY
         ▼
-Railway edge (TLS)
+Vercel Edge Network (TLS + routing via vercel.json)
         │
         ▼
-Docker container (this repo Dockerfile)
-  mcp-productivity --transport http
-  ├── POST /mcp     (Streamable HTTP)
+Python Serverless Function (api/index.py → Starlette ASGI app)
+  ├── POST /mcp     (Stateless Streamable HTTP)
   ├── GET  /health  (public)
-  └── Google APIs via OAuth refresh token (encrypted file or keyring N/A in container)
+  └── Google APIs via OAuth refresh token
+        (bootstrapped from TOKEN_BLOB_B64 → /tmp/token.json)
 ```
 
 **Trust model**
 
 - Client → server: static bearer (`MCP_API_KEY`).
-- Server → Google: refresh token from encrypted `GOOGLE_TOKEN_PATH` + `TOKEN_ENCRYPTION_KEY`.
-- One Google account per service instance (ADR-2).
+- Server → Google: refresh token from encrypted `GOOGLE_TOKEN_PATH` (`/tmp/token.json`) + `TOKEN_ENCRYPTION_KEY`.
+- One Google account per deployment (ADR-2).
+
+**Serverless caveats (v1)**
+
+- **Stateless HTTP:** Run Streamable HTTP in stateless mode (`stateless_http=True`, `json_response=True`) so requests do not depend on in-memory session state across serverless invocations.
+- **Ephemeral filesystem:** Vercel's deployment bundle is read-only; only `/tmp` is writable per instance.
+- **Rate limits:** In-process rate limiting is best-effort per warm function instance (not shared globally across concurrent instances).
 
 ---
 
 ## 3. Pre-deploy checklist (local)
 
-Complete these **before** creating the Railway service.
+Complete these **before** importing the repo into Vercel.
 
 ### 3.1 Repo hygiene
 
 - [ ] `Credentials.json` / `credentials.json`, `.env`, `token.json` are gitignored and **not** pushed.
-- [ ] Dockerfile builds locally:
+- [ ] `vercel.json` and `api/index.py` are present and tested locally.
 
-```bash
-docker build -t mcp-productivity .
+### 3.2 Vercel ASGI entrypoint & config
+
+Vercel runs Python ASGI apps directly (no `Dockerfile`, no `uvicorn.run(...)`, no `$PORT` binding):
+
+- Export a `create_http_app()` helper in `src/mcp_productivity/server.py` that:
+  1. Bootstraps `/tmp/token.json` from `TOKEN_BLOB_B64` if `GOOGLE_TOKEN_PATH` does not exist yet.
+  2. Builds the Starlette app with `stateless_http=True` (and `json_response=True`), `BearerAuthMiddleware`, optional `CORSMiddleware`, and `GET /health`.
+- Expose `app = create_http_app()` in `api/index.py`.
+- Route `/health` and `/mcp` to `/api/index.py` in `vercel.json`:
+
+```json
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/health", "destination": "/api/index.py" },
+    { "source": "/mcp", "destination": "/api/index.py" }
+  ]
+}
 ```
 
-### 3.2 Fix PORT binding (required for Railway) — **done**
-
-Railway injects `PORT`. The Dockerfile no longer hardcodes `--port 8080`.
-
-- `scripts/docker-entrypoint.sh` appends `--port $PORT` when the CLI was not given `--port`.
-- `railway.toml` start command: `mcp-productivity --transport http --host 0.0.0.0`.
+- Ensure Vercel installs the package dependencies (via `pyproject.toml` or `requirements.txt` at repo root).
 
 ### 3.3 Google OAuth (local, once)
 
-Interactive consent does **not** run well inside Railway. Do it locally:
+Interactive consent does **not** run inside Vercel. Do it locally:
 
 ```bash
 # With .env pointing at Credentials.json + TOKEN_ENCRYPTION_KEY + GOOGLE_TOKEN_PATH
@@ -74,7 +91,7 @@ mcp-productivity auth
 Confirm:
 
 - Encrypted token file exists (e.g. `token.json`).
-- Same `TOKEN_ENCRYPTION_KEY` will be set on Railway (must match or decrypt fails).
+- Same `TOKEN_ENCRYPTION_KEY` will be set in Vercel (must match or decrypt fails).
 
 ### 3.4 Generate / collect secrets
 
@@ -82,8 +99,8 @@ Confirm:
 |--------|-----|
 | `MCP_API_KEY` | Long random string (e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`) |
 | `TOKEN_ENCRYPTION_KEY` | Same Fernet key used when creating `token.json` |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | From Google Cloud OAuth client (preferred on Railway vs shipping the JSON file) |
-| Encrypted token bytes | Local `token.json` contents (Fernet blob) |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | From Google Cloud OAuth client (do not ship the JSON file) |
+| `TOKEN_BLOB_B64` | Base64 of local encrypted `token.json` |
 
 Optional policy: `ALLOWED_RECIPIENT_DOMAINS`, `BLOCKED_RECIPIENTS`, `ALLOWED_DOC_IDS`, rate limits.
 
@@ -99,17 +116,15 @@ SENDER_EMAIL=you@gmail.com
 
 ---
 
-## 4. Secret & file strategy on Railway
+## 4. Secret & token strategy on Vercel
 
-Containers have an ephemeral filesystem. Keyring is unreliable in Railway. Use **env + volume** (or env-only client secrets).
-
-### Recommended (env + `TOKEN_BLOB_B64`, no volume required)
+Vercel Serverless Functions have a read-only bundle and an ephemeral `/tmp` directory. Keyring and persistent volumes are unavailable. Use **environment variables + `/tmp` bootstrap**:
 
 | Config | Value |
 |--------|--------|
 | `GOOGLE_CLIENT_ID` | OAuth client id |
 | `GOOGLE_CLIENT_SECRET` | OAuth client secret |
-| `GOOGLE_TOKEN_PATH` | `/data/token.json` (Dockerfile default) |
+| `GOOGLE_TOKEN_PATH` | `/tmp/token.json` |
 | `TOKEN_ENCRYPTION_KEY` | Fernet key matching local token |
 | `TOKEN_BLOB_B64` | `base64` of local encrypted `token.json` |
 | `SENDER_EMAIL` | Your Gmail address |
@@ -122,51 +137,39 @@ Generate the blob locally (PowerShell):
 
 Or bash: `base64 -w0 token.json`
 
-Entrypoint writes the file on first boot (set `FORCE_TOKEN_BOOTSTRAP=1` to overwrite).
-
-### Alternative (volume)
-
-Mount a Railway volume at `/data` and copy encrypted `token.json` once. You can omit `TOKEN_BLOB_B64`.
-
-Do **not** set `GOOGLE_CLIENT_SECRETS_FILE` unless you also mount that JSON into the image/volume.
+On cold start, Python decodes `TOKEN_BLOB_B64` and writes it to `GOOGLE_TOKEN_PATH` (`/tmp/token.json`) with `0600` permissions. Leave `GOOGLE_CLIENT_SECRETS_FILE` unset.
 
 ---
 
-## 5. Railway setup steps
+## 5. Vercel setup steps
 
 ### 5.1 Create project
 
-1. Push this repo to GitHub/GitLab (secrets excluded).
-2. [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo**.
-3. Select this repository.
-4. Railway should detect the **Dockerfile**. If not: Settings → Build → Builder = Dockerfile.
+1. Push this repo to GitHub (secrets excluded).
+2. [Vercel](https://vercel.com) → **Add New…** → **Project** → import `gmail_gdoc_MCP`.
+3. Framework Preset: **Other** (Python Serverless Function).
+4. Root Directory: `.` (repo root).
 
-### 5.2 Service settings
+### 5.2 Project settings
 
 | Setting | Value |
 |---------|--------|
-| Build | Dockerfile (root) |
-| Start command | `mcp-productivity --transport http --host 0.0.0.0 --port $PORT` |
-| Replicas | **1** (in-process rate limits) |
-| Restart | On failure |
-| Public networking | Enable HTTP; generate domain |
-
-Health check (optional but recommended):
-
-- Path: `/health`
-- Expect: HTTP 200
+| Framework Preset | Other |
+| Build Command | (leave default / empty) |
+| Output Directory | (leave default / empty) |
+| Python Version | 3.11+ (matches `pyproject.toml`) |
+| Function Max Duration | 30s–60s (if configurable on plan) |
 
 ### 5.3 Environment variables
 
-Set in Railway → Variables (mark sensitive as secrets):
+Set in Vercel → Project → **Settings** → **Environment Variables** (Production, and Preview if desired):
 
 ```env
 MCP_TRANSPORT=http
-HOST=0.0.0.0
 MCP_API_KEY=<strong-random>
 GOOGLE_CLIENT_ID=<from-google-cloud>
 GOOGLE_CLIENT_SECRET=<from-google-cloud>
-GOOGLE_TOKEN_PATH=/data/token.json
+GOOGLE_TOKEN_PATH=/tmp/token.json
 TOKEN_ENCRYPTION_KEY=<same-as-local>
 TOKEN_BLOB_B64=<base64-of-encrypted-token.json>
 SENDER_EMAIL=you@gmail.com
@@ -179,20 +182,13 @@ LOG_LEVEL=INFO
 # EMAIL_RATE_LIMIT_PER_HOUR=20
 # DOC_APPEND_RATE_LIMIT_PER_HOUR=60
 # CORS_ORIGINS=https://claude.ai,https://chatgpt.com
-# AUDIT_LOG_PATH=/data/audit.jsonl
 ```
 
-Leave `GOOGLE_CLIENT_SECRETS_FILE` unset when using id/secret env vars.
+Leave `GOOGLE_CLIENT_SECRETS_FILE` and `AUDIT_LOG_PATH` unset (rely on Vercel Runtime Logs for structured JSON stderr logs).
 
-### 5.4 Token on disk (+ optional volume)
+### 5.4 Deploy
 
-1. Prefer `TOKEN_BLOB_B64` so the entrypoint creates `/data/token.json` at boot.
-2. Optional: mount a volume at `/data` if you want the token/audit to survive rebuilds without re-setting the blob.
-3. Optionally set `AUDIT_LOG_PATH=/data/audit.jsonl`.
-
-### 5.5 Deploy
-
-Trigger deploy. In logs you should see uvicorn/Starlette start without “MCP_API_KEY is required” or auth decrypt errors.
+Click **Deploy** (or push to `main` for automatic deploys). Check **Logs** in the Vercel dashboard to confirm the function boots without “MCP_API_KEY is required” or token decrypt errors.
 
 ---
 
@@ -201,19 +197,19 @@ Trigger deploy. In logs you should see uvicorn/Starlette start without “MCP_AP
 ### 6.1 Health (no auth)
 
 ```bash
-curl -sS https://<your-service>.up.railway.app/health
+curl -sS https://<your-project>.vercel.app/health
 # {"status":"ok"}
 ```
 
 ### 6.2 Auth gate
 
 ```bash
-curl -sS -o /dev/null -w "%{http_code}\n" https://<your-service>.up.railway.app/mcp
+curl -sS -o /dev/null -w "%{http_code}\n" https://<your-project>.vercel.app/mcp
 # 401
 
 curl -sS -o /dev/null -w "%{http_code}\n" \
   -H "Authorization: Bearer wrong" \
-  https://<your-service>.up.railway.app/mcp
+  https://<your-project>.vercel.app/mcp
 # 401
 ```
 
@@ -223,7 +219,7 @@ curl -sS -o /dev/null -w "%{http_code}\n" \
 {
   "mcpServers": {
     "productivity": {
-      "url": "https://<your-service>.up.railway.app/mcp",
+      "url": "https://<your-project>.vercel.app/mcp",
       "headers": {
         "Authorization": "Bearer <MCP_API_KEY>"
       }
@@ -236,7 +232,7 @@ curl -sS -o /dev/null -w "%{http_code}\n" \
 
 1. MCP Inspector or Cursor: `tools/list` → exactly `send_email`, `append_to_google_doc`.
 2. Call both with `dry_run: true`.
-3. One real `append_to_google_doc` to a test doc; one real `send_email` to yourself (after sender-email caveat is resolved).
+3. One real `append_to_google_doc` to a test doc; one real `send_email` to yourself.
 
 ---
 
@@ -255,20 +251,20 @@ curl -sS -o /dev/null -w "%{http_code}\n" \
 
 | Topic | Practice |
 |-------|----------|
-| Logs | Railway logs = structured JSON on stderr (`tool`, `status`, `error_code`, `duration_ms`) |
-| Rotate API key | Change `MCP_API_KEY`, redeploy, update all clients |
-| Re-auth Google | Run `mcp-productivity auth` locally → replace `/data/token.json` (keep same encryption key or update both) |
-| Scaling | Stay at **1** replica in v1 |
-| Cost | Hobby/trial fine for demos; expect always-on container cost vs serverless |
-| Domains | Optional custom domain + Railway TLS |
+| Logs | Vercel → Project → **Logs** (structured JSON on stderr: `tool`, `status`, `error_code`, `duration_ms`) |
+| Rotate API key | Update `MCP_API_KEY` in Vercel env vars, redeploy, update all clients |
+| Re-auth Google | Run `mcp-productivity auth` locally → regenerate `TOKEN_BLOB_B64` → update Vercel env var and redeploy |
+| Scaling | Automatic serverless scaling; note in-process rate limits are per warm instance |
+| Cost | Free Hobby tier suitable for personal/demo use; watch function execution duration |
+| Domains | Optional custom domain + automatic Vercel TLS |
 
 ---
 
 ## 9. Security checklist
 
-- [ ] `MCP_API_KEY` is long, random, and only in Railway secrets + client configs
-- [ ] `TOKEN_ENCRYPTION_KEY` and Google client secret never committed
-- [ ] Token file on volume is the **encrypted** blob, not Node-style plaintext OAuth JSON
+- [ ] `MCP_API_KEY` is long, random, and only in Vercel env vars + client configs
+- [ ] `TOKEN_ENCRYPTION_KEY`, `TOKEN_BLOB_B64`, and Google client secret never committed
+- [ ] `TOKEN_BLOB_B64` encodes the **encrypted** Fernet token blob, never plaintext OAuth JSON
 - [ ] Prefer allowlists in production (`ALLOWED_DOC_IDS`, `ALLOWED_RECIPIENT_DOMAINS`)
 - [ ] `/health` stays public; `/mcp` never public without bearer
 - [ ] Do not log token contents, email bodies, or doc content (already enforced in code)
@@ -279,12 +275,14 @@ curl -sS -o /dev/null -w "%{http_code}\n" \
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| Deploy crash: “MCP_API_KEY is required” | Missing env | Set `MCP_API_KEY` |
-| 502 / connection refused | Wrong port / CMD ignores `$PORT` | Start with `--port $PORT` or map service port 8080 |
-| Tool `AUTH_REQUIRED` | Missing/wrong token or encryption key | Remount token; match `TOKEN_ENCRYPTION_KEY` |
+| 500 on startup: “MCP_API_KEY is required” | Missing env var | Set `MCP_API_KEY` in Vercel and redeploy |
+| 404 on `/mcp` or `/health` | Missing/misconfigured `vercel.json` rewrites | Verify rewrites point to `/api/index.py` |
+| 400/404 “Session not found” on `/mcp` | Stateful HTTP across serverless instances | Enable `stateless_http=True` in `create_http_app()` |
+| Tool `AUTH_REQUIRED` | Missing `TOKEN_BLOB_B64`, wrong `GOOGLE_TOKEN_PATH`, or key mismatch | Set `GOOGLE_TOKEN_PATH=/tmp/token.json` and match `TOKEN_ENCRYPTION_KEY` |
+| Read-only filesystem error | `GOOGLE_TOKEN_PATH` or `AUDIT_LOG_PATH` points outside `/tmp` | Point writable paths to `/tmp/...` or unset `AUDIT_LOG_PATH` |
 | Tool `PERMISSION_DENIED` | Doc not shared / wrong Google account | Share doc with the connected account |
 | `send_email` fails after auth | Empty sender email (profile scope gap) | Set `SENDER_EMAIL` (§3.5) |
-| Rate limit errors under load | Single-process limiter or Google 429 | Lower traffic or raise limits; stay single replica |
+| Function timeout (504) | Slow Google API + retries exceed plan limit | Keep retry backoff bounded; increase function max duration if supported |
 
 ---
 
@@ -292,35 +290,34 @@ curl -sS -o /dev/null -w "%{http_code}\n" \
 
 | Step | Task | Done when |
 |------|------|-----------|
-| M1 | PORT-aware start command | **Implemented** — entrypoint + `railway.toml` |
-| M2 | Railway service + public URL | `/health` → 200 |
-| M3 | Env secrets + volume token | No `AUTH_REQUIRED` on dry_run |
+| M1 | Vercel ASGI entrypoint (`api/index.py`, `vercel.json`, stateless HTTP, `/tmp` token bootstrap) | Local ASGI smoke passes |
+| M2 | Vercel project + public URL | `/health` → 200 |
+| M3 | Env secrets + `TOKEN_BLOB_B64` | No `AUTH_REQUIRED` on `dry_run` |
 | M4 | Bearer verified | Unauthed `/mcp` → 401 |
 | M5 | Client connected | `tools/list` from Cursor or Inspector |
-| M6 | Live tool calls | One real append (+ email after sender fix) |
+| M6 | Live tool calls | One real append + one real send |
 
 ---
 
 ## 12. Follow-ups
 
-**Implemented in repo:** `TOKEN_BLOB_B64` entrypoint, `SENDER_EMAIL`, `railway.toml`, PORT-aware Docker start.
-
 Still optional later:
 
 1. Custom domain + tighter `CORS_ORIGINS`.
 2. v1.1 MCP OAuth 2.1 for hosted connectors (claude.ai / ChatGPT).
-3. Persist `/data` on a Railway volume if you want audit/token to survive without re-bootstrapping.
+3. Shared rate limiting via Upstash Redis / Vercel KV so limits apply globally across serverless instances.
 
 ---
 
 ## 13. Quick reference
 
 ```text
-Health:  GET  https://<host>/health
-MCP:     POST https://<host>/mcp
-Header:  Authorization: Bearer <MCP_API_KEY>
-Image:   Dockerfile (non-root appuser)
-Auth:    Local `mcp-productivity auth` → encrypted token on /data
+Health:     GET  https://<project>.vercel.app/health
+MCP:        POST https://<project>.vercel.app/mcp
+Header:     Authorization: Bearer <MCP_API_KEY>
+Entrypoint: api/index.py (Starlette ASGI, stateless Streamable HTTP)
+Config:     vercel.json (rewrites /health and /mcp → /api/index.py)
+Auth:       Local `mcp-productivity auth` → TOKEN_BLOB_B64 → /tmp/token.json
 ```
 
 Related docs: [problemStatement.md](./problemStatement.md) §7–8, [architecture.md](./architecture.md) §5–12, [README.md](./README.md).

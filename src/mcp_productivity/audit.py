@@ -35,7 +35,6 @@ def write_audit(
     settings: Settings | None = None,
 ) -> None:
     cfg = settings or get_settings()
-    path = cfg.resolved_audit_log_path()
     record: dict[str, Any] = {
         "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "tool": tool,
@@ -46,6 +45,7 @@ def write_audit(
         "dry_run": dry_run,
     }
     try:
+        path = cfg.resolved_audit_log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
