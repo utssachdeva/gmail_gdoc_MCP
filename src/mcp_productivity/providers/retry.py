@@ -92,7 +92,7 @@ def with_retries(fn: Callable[[], T], *, doc_context: bool = False) -> T:
             )
             logger.info(
                 "google_retry",
-                extra={"event": "google_retry", "attempt": attempt + 1, "message": str(exc)},
+                extra={"event": "google_retry", "attempt": attempt + 1, "detail": str(exc)},
             )
             if attempt < len(_BACKOFF) - 1:
                 time.sleep(delay)

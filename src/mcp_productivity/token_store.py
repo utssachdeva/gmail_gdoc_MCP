@@ -41,7 +41,7 @@ def bootstrap_token_file(settings: Settings | None = None) -> Path | None:
     except (binascii.Error, ValueError) as exc:
         logger.warning(
             "token_bootstrap_invalid_b64",
-            extra={"event": "token_bootstrap_invalid_b64", "message": str(exc)},
+            extra={"event": "token_bootstrap_invalid_b64", "detail": str(exc)},
         )
         return None
     try:
@@ -50,7 +50,7 @@ def bootstrap_token_file(settings: Settings | None = None) -> Path | None:
     except OSError as exc:
         logger.warning(
             "token_bootstrap_failed",
-            extra={"event": "token_bootstrap_failed", "message": str(exc)},
+            extra={"event": "token_bootstrap_failed", "detail": str(exc)},
         )
         return None
     try:
@@ -98,7 +98,7 @@ class TokenStore:
         except Exception as exc:  # noqa: BLE001
             logger.info(
                 "keyring_unavailable",
-                extra={"event": "keyring_unavailable", "message": str(exc)},
+                extra={"event": "keyring_unavailable", "detail": str(exc)},
             )
             return None
 
@@ -109,7 +109,7 @@ class TokenStore:
         except Exception as exc:  # noqa: BLE001
             logger.info(
                 "keyring_write_failed",
-                extra={"event": "keyring_write_failed", "message": str(exc)},
+                extra={"event": "keyring_write_failed", "detail": str(exc)},
             )
             return False
 
@@ -146,7 +146,7 @@ class TokenStore:
         except (InvalidToken, ToolError, ValueError) as exc:
             logger.warning(
                 "token_decrypt_failed",
-                extra={"event": "token_decrypt_failed", "message": str(exc)},
+                extra={"event": "token_decrypt_failed", "detail": str(exc)},
             )
             return None
 

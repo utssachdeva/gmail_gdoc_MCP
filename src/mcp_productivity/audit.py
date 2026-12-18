@@ -50,4 +50,4 @@ def write_audit(
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError as exc:
-        logger.warning("audit_write_failed", extra={"event": "audit_write_failed", "message": str(exc)})
+        logger.warning("audit_write_failed", extra={"event": "audit_write_failed", "detail": str(exc)})
