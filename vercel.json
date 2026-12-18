@@ -7,7 +7,7 @@
     }
   },
   "rewrites": [
-    { "source": "/health", "destination": "/api/index.py" },
-    { "source": "/mcp", "destination": "/api/index.py" }
+    { "source": "/health", "destination": "/api/index.py?__path=/health" },
+    { "source": "/mcp", "destination": "/api/index.py?__path=/mcp" }
   ]
 }
